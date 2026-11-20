@@ -1,0 +1,15 @@
+{
+  "name": "datapilot-ai",
+  "version": "1.0.0",
+  "private": true,
+  "description": "DataPilot AI local development workflow",
+  "scripts": {
+    "start": "node scripts/start.js",
+    "start:backend": "backend\\.venv\\Scripts\\python.exe -m uvicorn main:app --reload --app-dir backend",
+    "start:frontend": "http-server frontend --port 5501"
+  },
+  "devDependencies": {
+    "concurrently": "^9.2.1",
+    "http-server": "^14.1.1"
+  }
+}

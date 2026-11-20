@@ -1,0 +1,49 @@
+# Local dependencies and Python environments
+node_modules/
+.venv/
+venv/
+
+# Environment variables and local credentials
+.env
+.env.*
+!.env.example
+
+# Python bytecode and test/type/lint caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Generated build, coverage, and package output
+/build/
+/dist/
+**/build/
+**/dist
+*.egg-info/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Logs and temporary files
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+*.tmp
+*.temp
+*.bak
+*.swp
+
+# Local editor configuration
+.vscode/
+
+# Uploaded datasets are not persisted by the application
+backend/uploads/*
+!backend/uploads/.gitkeep
+
+# OS metadata
+.DS_Store
+Thumbs.db
