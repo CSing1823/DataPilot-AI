@@ -4,6 +4,48 @@ A local web app that profiles, checks, and charts CSV and Excel data, and answer
 
 This is a working prototype for use on your own computer, not a production service. See [Current limitations](#current-limitations).
 
+## Screenshots
+
+These screenshots use the public Global Superstore sample dataset. Click an image to open it full size.
+
+**AI Analyst:** ask a question in your own words and get an answer with a chart.
+
+<a href="docs/images/ai-analyst.png"><img src="docs/images/ai-analyst.png" width="100%" alt="AI Analyst page answering &quot;What are the top 5 products by sales? Show a bar chart&quot; with a list of five products, their sales totals, and a bar chart"></a>
+
+**How this was calculated:** check the table, filters, and row count behind each answer.
+
+<a href="docs/images/calculation.png"><img src="docs/images/calculation.png" width="100%" alt="Calculation details for total sales by product name, showing no filters, 51,290 of 51,290 rows used, a table of the top five products with their share of sales, and the token usage"></a>
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/images/upload-dataset.png"><img src="docs/images/upload-dataset.png" width="100%" alt="Upload page with a drag-and-drop area for CSV, XLSX, and XLS files up to 20 MB and the message Dataset ready"></a>
+      <br><b>Upload:</b> add a CSV or Excel file of up to 20 MB.
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/images/data-overview.png"><img src="docs/images/data-overview.png" width="100%" alt="Data overview page with a worksheet selector and cards showing 51,290 rows, 24 columns, 41,296 missing values, no duplicate rows, and the number of columns of each type"></a>
+      <br><b>Data overview:</b> choose a worksheet and see its size and column types.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/images/data-quality.png"><img src="docs/images/data-quality.png" width="100%" alt="Data quality page listing missing values for each column, with Postal Code marked Review because 80.51% of its values are missing"></a>
+      <br><b>Data quality:</b> find the columns that need attention.
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/images/exploratory-analysis.png"><img src="docs/images/exploratory-analysis.png" width="100%" alt="Exploratory analysis page with the mean, median, range, and quartiles of numerical columns such as Sales and Profit, and the most frequent values of categorical columns"></a>
+      <br><b>Exploratory analysis:</b> see statistics and frequent values.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/images/visualization.png"><img src="docs/images/visualization.png" width="100%" alt="Visualization builder with a list of dataset fields, chart settings, and a bar chart of the sum of sales by sub-category"></a>
+      <br><b>Visualizations:</b> build charts by dragging fields or using the menus.
+    </td>
+    <td width="50%"></td>
+  </tr>
+</table>
+
 ## Key features
 
 - **Ask your data questions.** The optional AI Analyst turns a question into calculations, then shows its answer with charts and the tables, filters, and row counts behind it.
@@ -42,29 +84,52 @@ flowchart LR
 
 ## Run locally on Windows
 
-Requires Python, Node.js, and Git. Tested with Python 3.13 and Node.js 24. Bootstrap, Plotly.js, and fonts load from CDNs, so the browser needs an internet connection.
+**Everything except the AI Analyst works without an API key.**
 
-Get the code, create the Python environment, and install the dependencies once:
+### 1. Install the prerequisites
+
+- [Python](https://www.python.org/downloads/), tested with 3.13
+- [Node.js](https://nodejs.org/), tested with version 24 (npm is included)
+- [Git](https://git-scm.com/downloads)
+
+The browser also needs an internet connection, because Bootstrap, Plotly.js, and fonts load from CDNs.
+
+### 2. Get the code
+
+In PowerShell:
 
 ```powershell
 git clone https://github.com/CSing1823/DataPilot-AI.git
 cd DataPilot-AI
+```
+
+If you downloaded the ZIP file instead, extract it and open PowerShell in the extracted folder, the one that contains `package.json`. Run all the commands below from this folder.
+
+### 3. Install the packages
+
+```powershell
 py -m venv backend\.venv
 backend\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
 npm install
 ```
 
-Start both services:
+You do not need to activate the virtual environment. If PowerShell reports that running scripts is disabled, use `npm.cmd` in place of `npm`.
+
+### 4. Optional: add a DeepSeek API key
+
+Only the AI Analyst needs this. You can skip it now and follow [AI Analyst setup](#ai-analyst-setup) later.
+
+### 5. Start the application
 
 ```powershell
 npm start
 ```
 
-Then open **http://127.0.0.1:5501**. To use the AI Analyst, also follow its [setup](#setup).
+Open **http://127.0.0.1:5501** in your browser. Ports 8000 and 5501 must be free. Press **Ctrl+C** in the same terminal to stop the application.
+
+### Development server
 
 `npm start` runs the FastAPI backend with Uvicorn's Python reload and starts the custom frontend development server. It watches HTML files in `frontend/`, CSS files in `frontend/css/`, and JavaScript files in `frontend/js/`, then asks connected pages to reload after relevant edits. The API is available at **http://127.0.0.1:8000** and its interactive documentation is at **http://127.0.0.1:8000/docs**. The dashboard is at **http://127.0.0.1:5501**.
-
-The parent command supervises both services. Press **Ctrl+C** in the same terminal to stop both.
 
 ### Standalone service commands
 
@@ -83,7 +148,7 @@ The frontend uses `http://127.0.0.1:8000/api` by default. Set `window.DATAPILOT_
 
 The AI Analyst is optional. Without an API key, the rest of the application works normally and the AI page shows setup instructions.
 
-### Setup
+### AI Analyst setup
 
 Create `backend\.env` from the example, add your DeepSeek API key after `DEEPSEEK_API_KEY=`, and restart the backend:
 
