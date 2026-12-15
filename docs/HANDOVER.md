@@ -1,6 +1,6 @@
-# DataPilot AI: handover
+# DataPilot AI: technical notes
 
-Updated 2026-12-15, after the AI Analyst was added. This replaces the earlier handover of the same date, which predates that feature. Setup and user documentation are in the [README](../README.md).
+For developers working on the code. Last updated 2026-12-15. Setup and user documentation are in the [README](../README.md).
 
 ## Purpose
 
@@ -92,9 +92,9 @@ node --test frontend/tests/ai.test.js
 | --- | --- |
 | Calculations, tools, limits, errors, privacy of logs | Backend tests. AI replies are scripted and go through the real SDK without a network. |
 | AI page helpers | Node tests |
-| AI page in a browser | Headless Edge with scripted AI replies: 50 checks passed. That script is not in the repository. It was not repeated after the last two prompt rules were added. |
-| Real DeepSeek answers | The project owner ran the smoke script and live browser questions. Figures matched, and the model declined to forecast. |
-| Existing features, page auto-refresh, Ctrl+C shutdown | Checked manually by the project owner |
+| AI page in a browser | Headless Edge with scripted AI replies: 50 checks passed. That script is not in the repository. It was not repeated after the last two prompt rules (below) were added. |
+| Real DeepSeek answers | Smoke script and browser questions, run manually. Figures matched, and the model declined to forecast. |
+| Existing features, page auto-refresh, Ctrl+C shutdown | Checked manually |
 
 Two prompt rules were added after the live checks: row counts must not be called orders or customers, and chart positions must not be described. Tests confirm that the rules are sent, not that the model always follows them.
 
@@ -111,9 +111,7 @@ Two prompt rules were added after the live checks: row counts must not be called
 - The 90-second limit cannot interrupt a calculation that is already running.
 - Grouping by a date and a second column gives no first or last value in the date summary.
 
-## Deferred issues
-
-Found in the first code inspection and not changed:
+## Known technical issues
 
 - Upload parsing runs on the server's event loop, so other requests wait during a large upload.
 - Switching worksheets holds the registry lock while Excel is parsed, which blocks access to every dataset.

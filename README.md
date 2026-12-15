@@ -1,46 +1,66 @@
 # DataPilot AI
 
-DataPilot AI is a local data analytics application for exploring CSV and Excel datasets. It provides dataset profiling, quality checks, exploratory statistics, interactive charts, a downloadable JSON report, and an optional AI Analyst that answers questions about the data. It is a development-stage local prototype, not a production-ready SaaS product.
+A local web app that profiles, checks, and charts CSV and Excel data, and answers questions about it in plain language using figures calculated by Pandas, not by the AI model.
 
-## Features
+This is a working prototype for use on your own computer, not a production service. See [Current limitations](#current-limitations).
 
-- Upload CSV, XLSX, and XLS files up to 20 MB.
-- Inspect a workbook's worksheets independently. The first worksheet loads by default; select another worksheet to refresh its profile, preview, quality report, exploratory analysis, and available visualization fields. Worksheets are never merged.
-- Review row and column counts, missing and duplicate values, inferred column types, a data preview, quality checks, and cleaning suggestions.
-- Explore numerical summaries, category frequencies, date ranges, and correlations.
-- Build Plotly histograms, box plots, bar charts, line charts, scatter plots, pie charts, and correlation heatmaps.
-- Assign fields to chart roles by drag and drop, or use the dropdown controls. Fields are grouped by inferred type. Bar and pie charts support COUNT, SUM, AVERAGE, MIN, and MAX; applicable charts can be grouped by a categorical or identifier field.
-- Delete a dataset through the application-styled confirmation dialog.
-- Download a pretty-printed JSON report with the existing `filename`, `profile`, `quality`, and `eda` sections.
-- Keep datasets temporarily in backend memory. Data is removed when the backend restarts or the dataset expires.
-- Ask questions in your own words with the optional AI Analyst. Figures come from calculations run by the backend, and each answer can show the tables, filters, and row counts behind it. This feature sends data to DeepSeek, an external service; see [AI Analyst](#ai-analyst).
+## Key features
 
-## Technology
+- **Ask your data questions.** The optional AI Analyst turns a question into calculations, then shows its answer with charts and the tables, filters, and row counts behind it.
+- **Automatic profiling.** See column types, missing values, duplicates, summary statistics, and correlations after an upload.
+- **Data quality report.** Find missing, duplicate, and constant data, and numbers stored as text, with cleaning suggestions.
+- **Chart builder.** Drag and drop fields to build histograms, box plots, bar, line, scatter, and pie charts, and correlation heatmaps.
+- **Excel worksheets.** Switch between the worksheets of a workbook; each is analyzed separately.
+- **JSON report.** Download the profile, quality, and statistics results.
 
-- Backend: Python, FastAPI, Uvicorn, Pandas, NumPy, OpenPyXL, and xlrd.
-- Frontend: HTML, CSS, Bootstrap 5, and vanilla JavaScript.
-- Charts: Plotly.js.
-- AI (optional): DeepSeek API through the OpenAI Python SDK.
-- Local development orchestration: Node.js, `concurrently`, and `http-server` for the standalone frontend command.
+## Tech stack
 
-Bootstrap, Plotly.js, and fonts are loaded from CDNs and require an internet connection in the browser.
+| Area | Technology |
+| --- | --- |
+| Backend | Python, FastAPI, Uvicorn, Pandas, NumPy, OpenPyXL, xlrd |
+| Frontend | HTML, CSS, vanilla JavaScript, Bootstrap 5, Plotly.js |
+| AI (optional) | DeepSeek API with tool calling, through the OpenAI Python SDK |
+| Tests | Python `unittest` and the Node.js test runner, with no calls to the AI service |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    UI["Browser<br/>JavaScript and Plotly"] -->|REST| API["FastAPI backend"]
+    API --> Store["Datasets in memory"]
+    API --> Calc["Pandas calculations"]
+    Store --> Calc
+    API <-->|"question, column details, results"| LLM["DeepSeek API"]
+```
+
+- **The model chooses the calculation; the backend performs it.** The model can call only three read-only tools, and the backend validates every argument. It never runs code or SQL written by the model.
+- **Answers can be checked.** Each answer includes the calculations it used. Only the wording comes from the model.
+- **Limited data sharing.** Complete rows and files are not sent to DeepSeek, but calculated results can include cell values. See [What is sent to DeepSeek](#what-is-sent-to-deepseek).
+- **Bounded cost.** Each question has limits on model calls, calculations, and time.
+
+[docs/HANDOVER.md](docs/HANDOVER.md) has the file map, the AI flow, and known technical issues.
 
 ## Run locally on Windows
 
-From the project root, create the Python environment and install backend dependencies once:
+Requires Python, Node.js, and Git. Tested with Python 3.13 and Node.js 24. Bootstrap, Plotly.js, and fonts load from CDNs, so the browser needs an internet connection.
+
+Get the code, create the Python environment, and install the dependencies once:
 
 ```powershell
-cd D:\DataPilot-AI
+git clone https://github.com/CSing1823/DataPilot-AI.git
+cd DataPilot-AI
 py -m venv backend\.venv
 backend\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+npm install
 ```
 
-Install the existing Node development dependencies and start both services:
+Start both services:
 
 ```powershell
-npm install
 npm start
 ```
+
+Then open **http://127.0.0.1:5501**. To use the AI Analyst, also follow its [setup](#setup).
 
 `npm start` runs the FastAPI backend with Uvicorn's Python reload and starts the custom frontend development server. It watches HTML files in `frontend/`, CSS files in `frontend/css/`, and JavaScript files in `frontend/js/`, then asks connected pages to reload after relevant edits. The API is available at **http://127.0.0.1:8000** and its interactive documentation is at **http://127.0.0.1:8000/docs**. The dashboard is at **http://127.0.0.1:5501**.
 
@@ -164,4 +184,6 @@ Supported chart types are `histogram`, `box`, `bar`, `line`, `scatter`, `pie`, a
 - This is a single-process prototype with no authentication and no rate limiting per user, so run it on your own computer only. Anyone who can reach the backend can use its AI key to ask questions.
 - Upload processing is limited to 20 MB, 250,000 rows, and 300 columns per sheet. XLS files require xlrd. Excel formulas are read as values and are not executed.
 - API CORS is configured for local development origins; review and restrict it before any deployment.
+- Large uploads and worksheet changes can make other requests wait. There is no limit on the number of datasets or their total memory.
+- On screens up to 650 pixels wide the navigation menu is hidden.
 - Cleaning suggestions are informational. The uploaded source data is not modified.
