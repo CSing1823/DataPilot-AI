@@ -77,13 +77,17 @@ def _grouped_values(df, x, y, aggregation, group_by=None):
     return list(values.index), [(None, [json_value(value) for value in values.values])]
 
 
-def _limit_chart_categories(df, x, limit=30):
-    """Keep categorical charts readable while preserving the remaining rows."""
+def _limit_chart_categories(df, x, y=None, aggregation='count', limit=30):
+    """Keep the highest-valued categories and relabel the remaining rows as other."""
     labels = _labels(df[x])
     counts = labels.value_counts()
     if len(counts) <= limit:
         return df
-    top_labels = set(counts.head(limit - 1).index)
+    ranking = counts
+    if aggregation != 'count':
+        grouped = df[y].groupby(labels, sort=False)
+        ranking = getattr(grouped, AGGREGATIONS[aggregation])().sort_values(ascending=False, kind='stable')
+    top_labels = set(ranking.head(limit - 1).index)
     other_label = '(other)'
     suffix = 2
     while other_label in counts.index:
@@ -128,7 +132,7 @@ def chart_data(df, kind, x=None, y=None, columns=None, aggregation='count', grou
                 raise ValueError('Choose a numerical measurement for Y; categorical fields cannot be aggregated as measures.')
         if aggregation != 'count' and not y:
             raise ValueError('SUM, AVERAGE, MIN, and MAX require a numerical Y measurement.')
-        chart_frame = _limit_chart_categories(df, x)
+        chart_frame = _limit_chart_categories(df, x, y, aggregation)
         labels, grouped = _grouped_values(chart_frame, x, y, aggregation, group_by)
         if kind == 'pie':
             if group_by:

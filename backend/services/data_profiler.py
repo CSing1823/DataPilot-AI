@@ -43,6 +43,9 @@ def column_types(df):
         s = df[col]
         if pd.api.types.is_datetime64_any_dtype(s):
             kind = 'date'
+        elif pd.api.types.is_bool_dtype(s):
+            # Pandas counts booleans as numeric, but True/False is a category.
+            kind = 'categorical'
         elif _identifier_by_name(col) or (pd.api.types.is_numeric_dtype(s) and _identifier_by_values(s)):
             kind = 'identifier'
         elif pd.api.types.is_numeric_dtype(s):
