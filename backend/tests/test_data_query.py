@@ -381,7 +381,7 @@ class ValidationTests(QueryTestCase):
             (dict(metrics=count, sort={'by': 'count', 'direction': 'up'}), 'sort direction'),
             (dict(metrics=count, sort='count'), 'object'),
         ]
-        cases += [(dict(metrics=count, limit=limit), 'limit') for limit in (0, 101, -1, 2.5, '5', True, None)]
+        cases += [(dict(metrics=count, limit=limit), 'limit') for limit in (0, 101, -1, 2.5, '5', True)]
         for kwargs, message in cases:
             with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, message):
                 aggregate(self.df, **kwargs)

@@ -2,20 +2,27 @@
 import asyncio
 from contextlib import asynccontextmanager, suppress
 from fastapi import FastAPI, UploadFile, File, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, StringConstraints
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from uuid import uuid4
 from pathlib import Path
-from threading import RLock
+from threading import BoundedSemaphore, RLock
 from time import monotonic
+from typing import Annotated, Literal
 import os
 import json
+import logging
 import math
 from services.data_processor import read_dataset, excel_sheet_names
 from services.data_profiler import profile, preview
 from services.data_cleaner import quality
 from services.data_analyzer import analyze, chart_data
+from services.data_query import ColumnCache
+from services import ai_chat, ai_client
+
+# Read settings from backend/.env before any of them are used below.
+ai_client.load_environment()
 
 def _positive_seconds(name, default):
     try:
@@ -58,7 +65,8 @@ class DatasetRegistry:
                      'created_at': now, 'last_access_at': now,
                      'workbook_content': workbook_content,
                      'sheet_names': list(sheet_names or []),
-                     'selected_sheet': selected_sheet}
+                     'selected_sheet': selected_sheet,
+                     'column_cache': ColumnCache(frame)}
             self.datasets[dataset_id] = entry
         return dict(entry)
 
@@ -109,6 +117,7 @@ class DatasetRegistry:
                 raise ValueError('Select a worksheet from this workbook.')
             frame = read_dataset(entry['filename'], entry['workbook_content'], sheet_name)
             entry['frame'] = frame
+            entry['column_cache'] = ColumnCache(frame)
             entry['selected_sheet'] = sheet_name
             entry['last_access_at'] = now
             return dict(entry)
@@ -164,6 +173,26 @@ MAX_UPLOAD = 20 * 1024 * 1024
 
 class WorksheetSelection(BaseModel):
     sheet_name: str
+
+
+class HistoryItem(BaseModel):
+    role: Literal['user', 'assistant']
+    content: str = Field(min_length=1, max_length=2000)
+
+
+class AIQuestion(BaseModel):
+    question: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
+    history: list[HistoryItem] = Field(default_factory=list, max_length=6)
+    expected_sheet: str | None = None
+
+
+MAX_CONCURRENT_QUESTIONS = 3
+ai_slots = BoundedSemaphore(MAX_CONCURRENT_QUESTIONS)
+logger = logging.getLogger('datapilot')
+
+
+def _ai_http_error(status, code, message):
+    return HTTPException(status, message, headers={'X-Error-Code': code})
 
 @app.get('/api/health')
 def health(): return {'status':'ok','service':'DataPilot AI API'}
@@ -241,6 +270,32 @@ def get_chart(dataset_id: str, chart_type: str, x: str|None=None, y: str|None=No
         return chart_data(get_dataset(dataset_id)['frame'], chart_type, x, y, selected_columns,
                           aggregation, group_by)
     except ValueError as exc: raise HTTPException(422,str(exc)) from exc
+
+@app.get('/api/ai/status')
+def ai_status(): return ai_client.status()
+
+
+@app.post('/api/dataset/{dataset_id}/ask')
+def ask_dataset(dataset_id: str, request: AIQuestion):
+    # One snapshot for the whole question, even if the worksheet changes meanwhile.
+    entry = get_dataset(dataset_id)
+    if request.expected_sheet is not None and request.expected_sheet != entry['selected_sheet']:
+        raise _ai_http_error(409, 'worksheet_changed', 'The active worksheet has changed. Reload it and ask again.')
+    if not ai_slots.acquire(blocking=False):
+        raise _ai_http_error(429, 'ai_busy', 'Several questions are already being answered. Try again shortly.')
+    try:
+        return ai_chat.answer_question(entry, request.question, [item.model_dump() for item in request.history])
+    except ai_client.AIError as exc:
+        logger.warning('AI question failed: %s', exc.code)
+        raise _ai_http_error(exc.status, exc.code, exc.message) from None
+    except Exception as exc:
+        # Log only the type: the message may contain dataset values. Raising an
+        # HTTPException also keeps the CORS headers, unlike an unhandled error.
+        logger.error('AI question failed: %s', type(exc).__name__)
+        raise _ai_http_error(*ai_client.ERRORS['internal']) from None
+    finally:
+        ai_slots.release()
+
 
 @app.get('/api/dataset/{dataset_id}/export')
 def export(dataset_id: str):

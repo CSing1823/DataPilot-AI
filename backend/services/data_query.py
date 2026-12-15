@@ -8,6 +8,7 @@ from datetime import date, datetime
 from difflib import get_close_matches
 import math
 import re
+from threading import RLock
 
 import numpy as np
 import pandas as pd
@@ -19,6 +20,8 @@ FUNCTIONS = ('sum', 'average', 'median', 'min', 'max', 'count', 'distinct_count'
 DATE_PARTS = ('year', 'quarter', 'month', 'week', 'day')
 OPERATORS = ('eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'in', 'contains', 'is_missing', 'not_missing')
 MAX_METRICS, MAX_GROUPS, MAX_FILTERS, MAX_LIMIT = 5, 2, 10, 100
+DEFAULT_LIMIT, DEFAULT_DATE_PART_LIMIT = 20, 100
+MAX_HINTS, MAX_HINT_CANDIDATES = 5, 5000
 MISSING_LABEL = '(missing)'
 
 _SHORT_DATE = r'^\s*(\d{1,2})[/.\-](\d{1,2})[/.\-](?:\d{4}|\d{2})(?!\d)'
@@ -121,14 +124,42 @@ def _warn_ambiguous(raw, parsed, name, warnings):
     _warn(warnings, message)
 
 
-class _Columns:
-    """Looks up columns and converts each one at most once per query."""
+class ColumnCache:
+    """Converted columns and types for exactly one frame, reusable across queries.
 
-    def __init__(self, df, warnings):
-        self.df, self.warnings, self.cache = df, warnings, {}
+    The frame is only read. Drop the cache together with the frame; a new frame
+    always needs a new cache.
+    """
+
+    def __init__(self, df):
+        self.frame = df
         self.names = {str(name): name for name in df.columns}
+        self._lock = RLock()  # Held while converting, so a column is never parsed twice.
+        self._types, self._columns = {}, {}
 
-    def __getitem__(self, name):
+    def type(self, name):
+        """Return the project-wide type of one known column."""
+        with self._lock:
+            if name not in self._types:
+                try:
+                    self._types[name] = column_types(self.frame[[self.names[name]]])[name]
+                except ValueError as exc:
+                    raise ValueError(f'{name} mixes different timezones, so its type could not be determined.') from exc
+            return self._types[name]
+
+    def column(self, name, warnings):
+        """Return one converted column, repeating any warnings about its data."""
+        self.check_name(name)
+        with self._lock:
+            if name not in self._columns:
+                found = []
+                self._columns[name] = (self._convert(name, found), tuple(found))
+            column, found = self._columns[name]
+        for message in found:
+            _warn(warnings, message)
+        return column
+
+    def check_name(self, name):
         if not isinstance(name, str):
             raise ValueError('Column names must be text.')
         if name not in self.names:
@@ -138,51 +169,46 @@ class _Columns:
             matches = [folded[match] for match in get_close_matches(name.casefold(), list(folded), n=3)]
             hint = f' Did you mean: {", ".join(matches)}?' if matches else ''
             raise ValueError(f'Column "{name}" was not found.{hint}')
-        if name not in self.cache:
-            self.cache[name] = self._convert(name)
-        return self.cache[name]
 
-    def _convert(self, name):
-        source = self.df[self.names[name]]
-        try:
-            column_type = column_types(source.to_frame())[name]
-        except ValueError as exc:
-            raise ValueError(f'{name} mixes different timezones, so its type could not be determined.') from exc
-        raw = source.reset_index(drop=True)
+    def _convert(self, name, warnings):
+        column_type = self.type(name)
+        raw = self.frame[self.names[name]].reset_index(drop=True)
         present = raw.dropna()
         if pd.api.types.is_bool_dtype(raw) or (
                 raw.dtype == object and len(present) and present.map(lambda v: isinstance(v, (bool, np.bool_))).all()):
             return _Column(name, column_type, 'boolean', raw.astype(object).where(raw.notna(), np.nan).astype(float))
         if column_type == 'date':
-            return self._convert_date(name, raw)
+            return self._convert_date(name, raw, warnings)
         if pd.api.types.is_numeric_dtype(raw):
             if not isinstance(raw.dtype, np.dtype):  # Nullable pandas types.
                 raw = raw.astype(float if raw.hasnans or raw.dtype.kind == 'f' else 'int64')
-            return _Column(name, column_type, 'number', self._drop_infinite(name, raw))
+            return _Column(name, column_type, 'number', self._drop_infinite(name, raw, warnings))
         if raw.dtype == object:
-            raw = self._drop_infinite(name, raw)
+            raw = self._drop_infinite(name, raw, warnings)
         return _Column(name, column_type, 'text', raw.map(str, na_action='ignore'))
 
-    def _convert_date(self, name, raw):
+    @staticmethod
+    def _convert_date(name, raw, warnings):
         parsed, timezone, mixed = _to_dates(raw)
         if mixed:
-            _warn(self.warnings, f'{name} mixes different timezones; its values were converted to UTC.')
+            _warn(warnings, f'{name} mixes different timezones; its values were converted to UTC.')
         failed = int((raw.notna() & parsed.isna()).sum())
         if failed:
-            _warn(self.warnings, f'{failed:,} value(s) in {name} could not be read as dates and were treated as missing.')
+            _warn(warnings, f'{failed:,} value(s) in {name} could not be read as dates and were treated as missing.')
         if not pd.api.types.is_datetime64_any_dtype(raw):
-            _warn_ambiguous(raw, parsed, name, self.warnings)
+            _warn_ambiguous(raw, parsed, name, warnings)
         whole_days = bool((parsed.dropna() == parsed.dropna().dt.normalize()).all())
         return _Column(name, 'date', 'date', parsed, timezone, whole_days)
 
-    def _drop_infinite(self, name, values):
+    @staticmethod
+    def _drop_infinite(name, values, warnings):
         if values.dtype == object:
             infinite = values.map(lambda v: isinstance(v, (float, np.floating)) and math.isinf(v)).astype(bool)
         else:
             infinite = pd.Series(np.isinf(values.to_numpy()), index=values.index)
         if not infinite.any():
             return values
-        _warn(self.warnings, f'{int(infinite.sum()):,} infinite value(s) in {name} were treated as missing.')
+        _warn(warnings, f'{int(infinite.sum()):,} infinite value(s) in {name} were treated as missing.')
         return values.mask(infinite)
 
 
@@ -238,9 +264,37 @@ def _compare(column, operator, value, warnings):
     return {'eq': values.eq, 'gt': values.gt, 'gte': values.ge, 'lt': values.lt, 'lte': values.le}[operator](value)
 
 
+def _clip(text, length=80):
+    return text if len(text) <= length else text[:length - 1] + '…'
+
+
+def _warn_no_match(column, value, warnings):
+    """Suggest real values when a text filter matches nothing; never apply them."""
+    counts = column.values.value_counts()
+    wanted = value.strip().casefold()
+    close = [text for text in counts.index if text.strip().casefold() == wanted]
+    folded = {}
+    for text in counts.index[:MAX_HINT_CANDIDATES]:  # Most frequent first; bounds the fuzzy search.
+        folded.setdefault(text.strip().casefold(), text)
+    for match in get_close_matches(wanted, list(folded), n=MAX_HINTS):
+        if folded[match] not in close:
+            close.append(folded[match])
+    hint = ', '.join(f'"{_clip(text)}"' for text in close[:MAX_HINTS])
+    _warn(warnings, f'No value in {column.name} is exactly "{_clip(value)}". '
+                    + (f'Close values: {hint}.' if hint else 'No close values were found.'))
+
+
+def _equals(column, value, warnings):
+    """Match one filter value exactly, with a hint when text matches nothing."""
+    mask = _compare(column, 'eq', value, warnings)
+    if column.kind == 'text' and not mask.any():
+        _warn_no_match(column, value, warnings)
+    return mask
+
+
 def _filter_mask(item, columns, warnings):
     _check_keys(item, 'filter', ('column', 'operator'), ('value',))
-    column = columns[item['column']]
+    column = columns.column(item['column'], warnings)
     operator = _choice(item['operator'], OPERATORS, 'filter operator')
     value = item.get('value')
     present = column.values.notna()
@@ -263,14 +317,14 @@ def _filter_mask(item, columns, warnings):
             raise ValueError(f'The in filter on {column.name} needs a list with at least one value.')
         mask = pd.Series(False, index=column.values.index)
         for option in value:
-            mask |= _compare(column, 'eq', option, warnings)
+            mask |= _equals(column, option, warnings)
         return mask
     if operator == 'ne':
         excluded = int((~present).sum())
         if excluded:
             _warn(warnings, f'{excluded:,} row(s) with no value in {column.name} were left out by the ne filter.')
         return present & ~_compare(column, 'eq', value, warnings)
-    return _compare(column, operator, value, warnings)
+    return _equals(column, value, warnings) if operator == 'eq' else _compare(column, operator, value, warnings)
 
 
 def _date_part(values, part):
@@ -321,7 +375,7 @@ def _calculate(values, function, codes=None):
     return getattr(target, {'average': 'mean', 'distinct_count': 'nunique'}.get(function, function))()
 
 
-def _metric(item, columns):
+def _metric(item, columns, warnings):
     """Validate a metric and return (column or None, function)."""
     _check_keys(item, 'metric', ('function',), ('column',))
     function = _choice(item['function'], FUNCTIONS, 'metric function')
@@ -329,7 +383,7 @@ def _metric(item, columns):
         if function != 'count':
             raise ValueError(f'The {function} metric needs a column.')
         return None, function
-    column = columns[item['column']]
+    column = columns.column(item['column'], warnings)
     if function in {'sum', 'average', 'median'} and column.type != 'numerical':
         raise ValueError(f'The {function} metric needs a numerical column; {column.name} is {column.type}.')
     if function in {'min', 'max'} and column.type not in {'numerical', 'date'}:
@@ -337,11 +391,13 @@ def _metric(item, columns):
     return column, function
 
 
-def aggregate(df, metrics, group_by=None, filters=None, sort=None, limit=20):
+def aggregate(df, metrics, group_by=None, filters=None, sort=None, limit=None, cache=None):
     """Filter, group and aggregate every matching row, then sort and limit.
 
     metrics:  [{column, function}]; group_by: [{column, date_part?}];
     filters:  [{column, operator, value}]; sort: {by, direction: asc|desc}.
+    limit defaults to 100 when grouping by a date_part, otherwise 20. Pass the
+    ColumnCache belonging to df to avoid re-parsing dates on repeated queries.
     Output columns are named "<function>_<column>" ("count" for a row count),
     "<metric>_percent", and "<column>" or "<column>_<date_part>" for groups.
     Invalid requests raise ValueError with a message that is safe to display.
@@ -349,15 +405,20 @@ def aggregate(df, metrics, group_by=None, filters=None, sort=None, limit=20):
     metrics = _items(metrics, 'metrics', 1, MAX_METRICS)
     group_by = _items(group_by, 'group_by', 0, MAX_GROUPS)
     filters = _items(filters, 'filters', 0, MAX_FILTERS)
+    if limit is None:
+        by_date_part = any(isinstance(item, dict) and item.get('date_part') is not None for item in group_by)
+        limit = DEFAULT_DATE_PART_LIMIT if by_date_part else DEFAULT_LIMIT
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_LIMIT:
         raise ValueError(f'limit must be a whole number from 1 to {MAX_LIMIT}.')
     warnings = []
-    columns = _Columns(df, warnings)
-    metric_specs = [_metric(item, columns) for item in metrics]
+    columns = ColumnCache(df) if cache is None else cache
+    if columns.frame is not df:
+        raise RuntimeError('The column cache belongs to a different frame.')
+    metric_specs = [_metric(item, columns, warnings) for item in metrics]
     group_specs = []
     for item in group_by:
         _check_keys(item, 'group', ('column',), ('date_part',))
-        column, part = columns[item['column']], item.get('date_part')
+        column, part = columns.column(item['column'], warnings), item.get('date_part')
         if part is not None:
             _choice(part, DATE_PARTS, 'date part')
             if column.kind != 'date':
