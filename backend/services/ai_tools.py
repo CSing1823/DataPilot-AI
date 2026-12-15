@@ -49,7 +49,8 @@ TOOLS = [
           'average, count, ranking, share, comparison and trend. Output columns are named <function>_<column> '
           '(or "count" for a row count), and grouped sum and count metrics also return <metric>_percent, the share '
           'of the overall value. Groups are named <column> or <column>_<date_part>. "overall" covers all matched '
-          'rows, even when the groups are truncated.',
+          'rows, even when the groups are truncated. Grouping by a date_part also returns "date_summary": the first, '
+          'last, highest and lowest group of each metric over all matched groups.',
           _object({
               'metrics': {'type': 'array', 'minItems': 1, 'maxItems': MAX_METRICS, 'items': _object({
                   'function': {'type': 'string', 'enum': list(FUNCTIONS)},
@@ -138,16 +139,49 @@ def _check_chart(chart, group_by):
         raise ValueError('A chart needs group_by.')
 
 
+_FUNCTION_LABELS = {'sum': 'Total', 'average': 'Average', 'median': 'Median', 'min': 'Lowest', 'max': 'Highest',
+                    'count': 'Number of values in', 'distinct_count': 'Number of different values in'}
+
+
+def column_labels(result, metrics, group_by):
+    """Map each output column to a readable name; the columns themselves keep their keys."""
+    labels = {}
+    for name, item in zip(result['columns'], group_by):
+        labels[name] = f'{item["column"]} ({item["date_part"]})' if item.get('date_part') else item['column']
+    for name, item in zip(result['overall'], metrics):
+        labels[name] = f'{_FUNCTION_LABELS[item["function"]]} {item["column"]}' if item.get('column') else 'Number of rows'
+    previous = None
+    for name in result['columns']:  # A percentage column directly follows its metric.
+        if name not in labels:
+            labels[name] = f'{labels[previous]} (% of overall)'
+        previous = name
+    return labels
+
+
+def _map_summary(summary, change_value, change_label):
+    """Copy a date summary with its values and group labels converted."""
+    def convert(node, key=None):
+        if isinstance(node, dict):
+            return {name: convert(item, name) for name, item in node.items()}
+        if isinstance(node, list):
+            return [convert(item, key) for item in node]
+        return change_value(node) if key == 'value' else change_label(node) if key in {'group', 'groups'} else node
+    return convert(summary)
+
+
 def _rounded(result, group_count):
     """Round metric columns; group labels must stay exact."""
     percents = {name for name in result['columns'][group_count:] if name not in result['overall']}
     metrics = set(result['overall'])
     rows = [{name: _round(value, name in percents) if name in metrics or name in percents else value
              for name, value in row.items()} for row in result['rows']]
-    return {**result, 'rows': rows, 'overall': {name: _round(value) for name, value in result['overall'].items()}}
+    rounded = {**result, 'rows': rows, 'overall': {name: _round(value) for name, value in result['overall'].items()}}
+    if 'date_summary' in result:
+        rounded['date_summary'] = _map_summary(result['date_summary'], _round, lambda label: label)
+    return rounded
 
 
-def build_chart(result, chart, group_by):
+def build_chart(result, chart, group_by, names):
     """Build Plotly data and layout from an aggregate result, or explain why not."""
     rows, kind = result['rows'], chart['type']
     groups, metrics = result['columns'][:len(group_by)], list(result['overall'])
@@ -188,11 +222,11 @@ def build_chart(result, chart, group_by):
             series.setdefault(row[groups[1 - x_index]], {})[row[x_name]] = row[metrics[0]]
         data = [trace(name, values) for name, values in series.items()]
     else:
-        data = [trace(name, {row[x_name]: row[name] for row in rows}) for name in metrics]
+        data = [trace(names[name], {row[x_name]: row[name] for row in rows}) for name in metrics]
     # Months and days are real dates, which keeps gaps visible; other labels are categories.
     real_dates = group_by[x_index].get('date_part') in {'month', 'day'} and MISSING_LABEL not in labels
-    layout |= {'xaxis': {'title': x_name, 'automargin': True, 'type': 'date' if real_dates else 'category'},
-               'yaxis': {'title': metrics[0] if len(metrics) == 1 else 'Value', 'automargin': True}}
+    layout |= {'xaxis': {'title': names[x_name], 'automargin': True, 'type': 'date' if real_dates else 'category'},
+               'yaxis': {'title': names[metrics[0]] if len(metrics) == 1 else 'Value', 'automargin': True}}
     if kind == 'bar':
         layout['barmode'] = 'group'
     return {'data': data, 'layout': layout}
@@ -297,9 +331,12 @@ class ToolSession:
             _check_chart(chart, group_by)
         result = _rounded(aggregate(self.frame, cache=self.cache, **query), len(group_by))
 
+        labels = column_labels(result, query['metrics'], group_by)
         rows = [[_clip(row[name]) for name in result['columns']] for row in result['rows']]
         payload = {**result, 'rows': rows}
         payload['warnings'] = [_clip(text, MAX_WARNING_CHARS) for text in result['warnings']]
+        if 'date_summary' in result:
+            payload['date_summary'] = _map_summary(result['date_summary'], _clip, _clip)
         if any(isinstance(value, str) and len(value) > MAX_TEXT_CHARS for row in result['rows'] for value in row.values()):
             payload['text_cut'] = f'Text longer than {MAX_TEXT_CHARS} characters was shortened and ends with "…".'
         figure = None
@@ -307,7 +344,7 @@ class ToolSession:
             try:
                 if len(self.charts) >= MAX_CHARTS:
                     raise ValueError(f'the limit of {MAX_CHARTS} charts was reached')
-                figure = build_chart(result, chart, group_by)
+                figure = build_chart(result, chart, group_by, labels)
                 payload['chart'] = f'The {chart["type"]} chart is shown to the user with all {len(rows)} returned groups.'
             except ValueError as exc:
                 payload['chart'] = f'Not created: {exc}.'
@@ -315,6 +352,6 @@ class ToolSession:
         # Record only once the model has a usable result.
         if figure is not None:
             self.charts.append(figure)
-        self.evidence.append({'tool': 'query_data', 'arguments': arguments, 'result': result})
+        self.evidence.append({'tool': 'query_data', 'arguments': arguments, 'labels': labels, 'result': result})
         self._note(result['warnings'])
         return payload

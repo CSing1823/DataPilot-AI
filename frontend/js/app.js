@@ -26,12 +26,6 @@ input.addEventListener('change', () => input.files[0] && upload(input.files[0]))
 }));
 dropzone.addEventListener('drop', event => { const file = event.dataTransfer.files[0]; if (file) upload(file); });
 
-function esc(value) {
-  return String(value ?? '').replace(/[&<>"']/g, char => ({
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
-  }[char]));
-}
-
 class StaleDatasetOperation extends Error {}
 
 function assertCurrentDatasetOperation(operationId) {
@@ -41,6 +35,7 @@ function assertCurrentDatasetOperation(operationId) {
 function beginDatasetOperation() {
   datasetOperationId += 1;
   chartRequestId += 1;
+  cancelAiRequest('dataset');
   clearDatasetOperationMessage();
   return datasetOperationId;
 }
@@ -88,6 +83,7 @@ function clearDatasetIfMatching(targetId, { operationId = null, invalidationOper
     profileData = null;
     if (invalidationOperationId !== null && invalidationOperationId === datasetOperationId) datasetOperationId += 1;
     clearChart();
+    resetAiChat();
     setDatasetAvailable(false);
   }
   let storageError = storageReadError;
@@ -322,7 +318,7 @@ async function loadDataset(nextDatasetId, filename, nextProfileData, operationId
     ['Identifiers', profileData.identifier_columns || []]
   ];
   $('column-summary').innerHTML = columnGroups.map(([label, columns]) => `<div><b>${label}</b><span>${columns.length ? columns.map(esc).join(', ') : 'None detected'}</span></div>`).join('');
-  renderPreview(preview); renderQuality(quality); renderEda(eda); initColumns();
+  renderPreview(preview); renderQuality(quality); renderEda(eda); initColumns(); resetAiChat(eda);
   setDatasetAvailable(true); renderDashboardSnapshot(); syncDatasetActions();
   if (navigateToOverview) location.hash = 'overview';
   if (persistenceError) {
@@ -546,19 +542,9 @@ $('draw-chart').addEventListener('click', async () => {
     if (requestId !== chartRequestId) return;
     await new Promise(requestAnimationFrame);
     if (requestId !== chartRequestId) return;
-    const xAxis = result.layout.xaxis || {}, yAxis = result.layout.yaxis || {};
     const render = chartRenderQueue.then(async () => {
       if (requestId !== chartRequestId) return false;
-      await Plotly.newPlot('chart', result.data, {
-      ...result.layout, autosize: true, height: 390, paper_bgcolor: '#fff', plot_bgcolor: '#fff',
-      font: { family: 'DM Sans', color: '#6d7890', size: 11 },
-      title: { text: result.layout.title?.text || result.layout.title || 'Data visualization', x: 0.02, xanchor: 'left', y: 0.98, yanchor: 'top', pad: { b: 16 } },
-      ...(type === 'pie' ? {} : {
-        xaxis: { ...xAxis, automargin: true, title: { text: typeof xAxis.title === 'string' ? xAxis.title : xAxis.title?.text || 'X', standoff: 14 } },
-        yaxis: { ...yAxis, automargin: true, title: { text: typeof yAxis.title === 'string' ? yAxis.title : yAxis.title?.text || 'Y', standoff: 14 } }
-      }),
-      margin: { l: 68, r: 32, t: 78, b: 82 }
-      }, { responsive: true, displayModeBar: false, scrollZoom: true });
+      await renderPlotlyChart($('chart'), result);
       if (requestId !== chartRequestId) {
         Plotly.purge('chart');
         return false;
@@ -568,22 +554,24 @@ $('draw-chart').addEventListener('click', async () => {
     chartRenderQueue = render.catch(() => {});
     if (!await render || requestId !== chartRequestId) return;
     chartMessageElement.textContent = '';
-    resizeChart();
+    resizeCharts();
   } catch (error) {
     if (requestId !== chartRequestId) return;
     clearChart(); chartMessageElement.classList.add('error'); chartMessageElement.textContent = error.message;
   }
 });
 
-function resizeChart() {
-  const chart = $('chart');
-  if (!window.Plotly || !chart.data || chart.closest('.page-view')?.hidden) return;
-  requestAnimationFrame(() => Plotly.Plots.resize(chart));
+function resizeCharts() {
+  if (!window.Plotly) return;
+  document.querySelectorAll('#chart, .ai-chart').forEach(chart => {
+    if (!chart.data || chart.closest('.page-view')?.hidden) return;
+    requestAnimationFrame(() => { if (chart.data) Plotly.Plots.resize(chart); });
+  });
 }
 
 let resizeTimer;
 window.addEventListener('resize', () => {
-  clearTimeout(resizeTimer); resizeTimer = setTimeout(resizeChart, 120);
+  clearTimeout(resizeTimer); resizeTimer = setTimeout(resizeCharts, 120);
 });
 
 const routeInfo = {
@@ -593,6 +581,7 @@ const routeInfo = {
   quality: ['Data quality', 'Review missing values, duplicates, and suggested checks.'],
   eda: ['Exploratory analysis', 'Explore descriptive statistics and category frequencies.'],
   visualizations: ['Visualizations', 'Build interactive charts from your dataset.'],
+  ai: ['AI Analyst', 'Ask questions about your dataset and see how each answer was calculated.'],
   about: ['About DataPilot AI', 'A local analytics workspace for understanding your data.']
 };
 
@@ -641,7 +630,7 @@ function initSpa() {
   deleteModal.addEventListener('cancel', event => { if (deletionInProgress) event.preventDefault(); });
   $('worksheet-select').addEventListener('change', switchWorksheet);
   const preview = results.querySelector('.preview-panel'), footer = $('about');
-  const qualityPanel = $('quality'), edaPanel = $('analysis'), visualPanel = $('visuals');
+  const qualityPanel = $('quality'), edaPanel = $('analysis'), visualPanel = $('visuals'), aiPanel = $('ai-panel');
   chartMessageElement = $('chart-message');
   // Remove legacy in-page fragment targets so route hashes never scroll into hidden content.
   welcome.removeAttribute('id'); uploadCard.id = 'upload-card'; qualityPanel.id = 'quality-panel';
@@ -667,7 +656,8 @@ function initSpa() {
   for (const [route, panel, title, description] of [
     ['quality', qualityPanel, 'No quality report yet', 'Upload a dataset to see missing values, duplicates, and recommendations.'],
     ['eda', edaPanel, 'No analysis to show yet', 'Upload a dataset to calculate descriptive statistics and category frequencies.'],
-    ['visualizations', visualPanel, 'No dataset to visualize yet', 'Upload a dataset to choose columns and generate interactive charts.']
+    ['visualizations', visualPanel, 'No dataset to visualize yet', 'Upload a dataset to choose columns and generate interactive charts.'],
+    ['ai', aiPanel, 'No dataset to ask about yet', 'Upload a dataset to ask questions about it in your own words.']
   ]) {
     const data = document.createElement('div'); data.className = 'dataset-content'; data.append(panel);
     pages[route].append(emptyState(title, description), data);
@@ -676,10 +666,10 @@ function initSpa() {
   const aboutPanel = document.createElement('div'); aboutPanel.className = 'about-page';
   aboutPanel.innerHTML = `<section class="panel about-intro"><div class="panel-heading"><div><div class="section-kicker">ABOUT THE PRODUCT</div><h3>Upload your data. Discover insights.</h3><p>DataPilot AI is an AI-powered data analytics platform designed to help users understand, explore, and gain insights from their datasets.</p></div><span class="panel-icon purple">✦</span></div></section>
     <div class="about-grid">
-      <section class="panel about-section"><h3>Key features</h3><ul><li>Automated Data Profiling</li><li>Data Quality Assessment</li><li>Exploratory Data Analysis</li><li>Interactive Data Visualization</li><li>AI-Powered Data Insights <span class="planned-tag">Planned</span></li></ul></section>
-      <section class="panel about-section"><h3>Technology stack</h3><div class="technology-tags"><span>Python</span><span>FastAPI</span><span>Pandas</span><span>NumPy</span><span>Plotly.js</span><span>HTML</span><span>CSS</span><span>Bootstrap</span><span>JavaScript</span></div></section>
+      <section class="panel about-section"><h3>Key features</h3><ul><li>Automated Data Profiling</li><li>Data Quality Assessment</li><li>Exploratory Data Analysis</li><li>Interactive Data Visualization</li><li>AI Analyst for questions in your own words <span class="available-tag">Available</span></li></ul></section>
+      <section class="panel about-section"><h3>Technology stack</h3><div class="technology-tags"><span>Python</span><span>FastAPI</span><span>Pandas</span><span>NumPy</span><span>Plotly.js</span><span>HTML</span><span>CSS</span><span>Bootstrap</span><span>JavaScript</span><span>DeepSeek API (optional)</span></div></section>
       <section class="panel about-section"><h3>Product information</h3><dl><div><dt>Product name</dt><dd>DataPilot AI</dd></div><div><dt>Category</dt><dd>Data Analytics SaaS</dd></div><div><dt>Version</dt><dd>Stage 1 / MVP</dd></div><div><dt>Development status</dt><dd>Local Development</dd></div></dl></section>
-      <section class="panel about-section privacy-note"><h3>Privacy and data handling</h3><p>Uploaded datasets are processed in server memory for this local development session. Data is cleared when the backend restarts; files are not permanently stored by this application.</p></section>
+      <section class="panel about-section privacy-note"><h3>Privacy and data handling</h3><p>Uploaded datasets are processed in the memory of this local server. They are cleared when they expire, when you delete them, or when the backend restarts; files are not permanently stored by this application.</p><p>Profiling, quality checks, statistics and the visualization builder run only on this server. The optional AI Analyst is different: when you ask a question, the file, worksheet and column names, your question and recent chat, summary statistics and grouped results are sent to DeepSeek, an external service. These can include names or other values from cells. Complete rows and the full file are not sent.</p></section>
     </div>`;
   pages.about.append(aboutPanel, footer);
 
@@ -687,6 +677,7 @@ function initSpa() {
   Object.values(pages).forEach(page => content.append(page));
   setDatasetAvailable(false);
   syncDatasetActions();
+  initAiPage();
   if (!routeInfo[location.hash.slice(1)]) history.replaceState(null, '', `${location.pathname}${location.search}#dashboard`);
   renderRoute();
 }
@@ -718,7 +709,8 @@ function renderRoute() {
   const slot = route === 'upload' ? 'upload-slot' : 'dashboard-upload-slot';
   $(slot).append(uploadElement);
   window.scrollTo({ top: 0, behavior: 'auto' });
-  if (route === 'visualizations') setTimeout(resizeChart, 40);
+  if (route === 'visualizations' || route === 'ai') setTimeout(resizeCharts, 40);
+  if (route === 'ai') openAiPage();
 }
 
 async function restoreDataset() {

@@ -216,6 +216,73 @@ class GroupingTests(QueryTestCase):
         self.assertEqual(result['rows'][0]['count_2'], 2)
 
 
+class DateSummaryTests(QueryTestCase):
+    MONTH = [{'column': 'd', 'date_part': 'month'}]
+
+    def summary(self, rows, metrics=None, group_by=None, **kwargs):
+        df = pd.DataFrame(rows, columns=['d', 'shop', 'v'])
+        return self.run_query(df, metrics or [metric('sum', 'v')], group_by or self.MONTH, **kwargs)['date_summary']
+
+    def test_first_last_highest_and_lowest(self):
+        rows = [('2025-02-01', 'a', 7), ('2024-12-01', 'a', 5), ('2025-01-03', 'a', 9), ('2025-01-09', 'a', 1), ('2025-03-01', 'a', 2)]
+        self.assertEqual(self.summary(rows), {'groups_covered': 4, 'metrics': {'sum_v': {
+            'first': {'group': '2024-12', 'value': 5}, 'last': {'group': '2025-03', 'value': 2},
+            'highest': {'value': 10, 'groups': ['2025-01'], 'group_count': 1},
+            'lowest': {'value': 2, 'groups': ['2025-03'], 'group_count': 1}}}})
+
+    def test_truncated_and_sorted_results_still_cover_every_group(self):
+        # 48 months valued 100-147, except a dip in October of the last year.
+        months = pd.date_range('2011-01-01', periods=48, freq='MS')
+        rows = [(day, 'a', 50 if str(day)[:7] == '2014-10' else 100 + i) for i, day in enumerate(months)]
+        for sort in (None, {'by': 'sum_v', 'direction': 'desc'}):
+            summary = self.summary(rows, limit=3, sort=sort)
+            item = summary['metrics']['sum_v']
+            self.assertEqual(summary['groups_covered'], 48)
+            self.assertEqual((item['first']['group'], item['last']), ('2011-01', {'group': '2014-12', 'value': 147}))
+            self.assertEqual((item['lowest']['groups'], item['lowest']['value']), (['2014-10'], 50))
+            self.assertEqual(item['highest']['groups'], ['2014-12'])
+        # A filtered query gives the true figures for part of the period.
+        part = self.summary(rows, filters=[where('d', 'gte', '2014-08-01')])
+        self.assertEqual((part['groups_covered'], part['metrics']['sum_v']['lowest']['value']), (5, 50))
+
+    def test_ties_are_listed_up_to_five_and_counted(self):
+        rows = [(f'2025-{month:02d}-01', 'a', 4) for month in range(1, 9)]
+        item = self.summary(rows)['metrics']['sum_v']
+        self.assertEqual(item['highest'], {'value': 4, 'groups': ['2025-01', '2025-02', '2025-03', '2025-04', '2025-05'], 'group_count': 8})
+        self.assertEqual(item['lowest'], item['highest'])
+
+    def test_null_values(self):
+        rows = [('2025-01-01', 'a', None), ('2025-02-01', 'a', 3), ('2025-03-01', 'a', 8)]
+        item = self.summary(rows)['metrics']['sum_v']
+        self.assertEqual(item['first'], {'group': '2025-01', 'value': None})
+        self.assertEqual((item['lowest']['value'], item['highest']['value'], item['empty_groups']), (3, 8, 1))
+        empty = self.summary([(f'2025-0{month}-01', 'a', np.nan) for month in (1, 2, 3)], [metric('sum', 'v'), metric('count')])
+        self.assertEqual((empty['metrics']['sum_v']['highest'], empty['metrics']['sum_v']['lowest']), (None, None))
+        self.assertEqual(empty['metrics']['count']['highest']['value'], 1)
+
+    def test_rows_without_a_date_are_not_a_period(self):
+        rows = [('2025-01-01', 'a', 1), ('2025-02-01', 'a', 2), ('2025-02-03', 'a', 3), ('2025-02-04', 'a', 1), (None, 'a', 999)]
+        summary = self.summary(rows)
+        item = summary['metrics']['sum_v']
+        self.assertEqual((summary['groups_covered'], summary['groups_without_date']), (2, 1))
+        self.assertEqual((item['last']['group'], item['highest']['value']), ('2025-02', 6))
+        only_missing = pd.DataFrame({'d': pd.to_datetime([None, None]), 'v': [1, 2]})
+        self.assertNotIn('date_summary', self.run_query(only_missing, [metric('sum', 'v')], self.MONTH))
+
+    def test_two_groups_give_only_highest_and_lowest(self):
+        rows = [('2025-01-01', 'a', 1), ('2025-01-01', 'b', 5), ('2025-02-01', 'a', 3)]
+        item = self.summary(rows, group_by=[{'column': 'shop'}, *self.MONTH])['metrics']['sum_v']
+        self.assertEqual(item, {'highest': {'value': 5, 'groups': [['b', '2025-01']], 'group_count': 1},
+                                'lowest': {'value': 1, 'groups': [['a', '2025-01']], 'group_count': 1}})
+
+    def test_only_present_when_grouped_by_a_date_part(self):
+        df = pd.DataFrame({'d': ['2025-01-01'] * 3, 'v': [1, 2, 3]})
+        for group in (None, [{'column': 'd'}]):
+            self.assertNotIn('date_summary', self.run_query(df, [metric('sum', 'v')], group))
+        no_rows = self.run_query(df, [metric('sum', 'v')], self.MONTH, [where('v', 'gt', 9)])
+        self.assertNotIn('date_summary', no_rows)
+
+
 class SortLimitAndPercentTests(QueryTestCase):
     def setUp(self):
         self.df = pd.DataFrame({'p': ['d', 'c', 'b', 'a', 'a'], 'v': [50, 20, 20, 4, 6]})

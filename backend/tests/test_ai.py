@@ -119,6 +119,23 @@ class LoopTests(AITestCase):
                          ['get_quality', 'get_statistics', 'query_data'])
         self.assertNotIn('org-private', json.dumps(headers))
 
+    def test_language_reminder_follows_the_latest_question(self):
+        history = [{'role': 'user', 'content': '哪个产品最高？'}, {'role': 'assistant', 'content': '笔记本电脑。'}]
+        self.ask(*[reply(calls=[query()])] * 4, reply('Laptop.'), question='What about the lowest?', history=history)
+        latest = [m['content'] for m in self.sent[0]['messages'] if m['role'] == 'user'][-1]
+        self.assertTrue(latest.endswith(f'Question:\nWhat about the lowest?\n\n{ai_chat.LANGUAGE_REMINDER}'))
+        self.assertEqual(json.dumps(self.sent[0]).count(ai_chat.LANGUAGE_REMINDER), 1)
+        self.assertIn('language of the latest question', self.sent[0]['messages'][0]['content'])
+        self.assertIn('language of the latest question', self.sent[-1]['messages'][-1]['content'])
+
+    def test_prompt_has_the_row_count_and_chart_position_rules(self):
+        self.ask(reply('Hello.'))
+        rules = self.sent[0]['messages'][0]['content'].splitlines()
+        self.assertIn('- A row count is a number of rows or records. Never call it orders, customers or any other '
+                      'entity unless distinct_count on the matching ID column was used.', rules)
+        self.assertIn('- Do not describe where a chart is positioned, such as "above" or "below". Just say it is '
+                      'included.', rules)
+
     def test_two_tool_calls_in_one_response(self):
         body = self.ask(reply(calls=[query(), ('get_statistics', {'columns': ['sales', 'product']})]), reply('Done.')).json()
         self.assertEqual(body['tools_used'], ['query_data', 'get_statistics'])
@@ -397,9 +414,40 @@ class ToolTests(unittest.TestCase):
             'B': (['2024-12', '2025-01', '2025-02'], [None, None, 1.2346])})
         self.assertEqual(chart['layout']['xaxis']['type'], 'date')
 
+    def test_date_summary_reaches_the_model_and_the_evidence(self):
+        sent = self.query(group_by=[{'column': 'day', 'date_part': 'month'}], limit=1)
+        evidence = self.session.evidence[0]['result']['date_summary']
+        self.assertEqual(sent['date_summary'], evidence)
+        self.assertEqual(evidence['groups_covered'], 3)
+        self.assertEqual(evidence['metrics']['sum_v'], {
+            'first': {'group': '2024-12', 'value': 10}, 'last': {'group': '2025-02', 'value': 41.2346},
+            'highest': {'value': 41.2346, 'groups': ['2025-02'], 'group_count': 1},
+            'lowest': {'value': 10, 'groups': ['2024-12'], 'group_count': 1}})
+        self.assertEqual(len(sent['rows']), 1)
+
+    def test_long_labels_in_the_summary_are_shortened_for_the_model_only(self):
+        session = self.new_session(pd.DataFrame({'day': ['2025-01-01'] * 3, 'shop': ['x' * 500] * 3, 'v': [1.5, 2, 3]}))
+        sent = self.query(session=session, group_by=[{'column': 'shop'}, {'column': 'day', 'date_part': 'month'}])
+        path = lambda summary: summary['metrics']['sum_v']['highest']['groups'][0][0]
+        self.assertEqual(len(path(sent['date_summary'])), ai_tools.MAX_TEXT_CHARS)
+        self.assertEqual(len(path(session.evidence[0]['result']['date_summary'])), 500)
+
+    def test_readable_labels_keep_the_internal_keys(self):
+        session = self.new_session(pd.DataFrame({'Order Date': ['2025-01-01', '2025-02-01', '2025-02-03'], 'Sales': [1.5, 2, 3]}))
+        session.run('query_data', json.dumps({
+            'metrics': [{'function': 'sum', 'column': 'Sales'}], 'chart': {'type': 'line', 'title': 'T'},
+            'group_by': [{'column': 'Order Date', 'date_part': 'month'}]}))
+        evidence, layout = session.evidence[0], session.charts[0]['layout']
+        self.assertEqual(evidence['result']['columns'], ['Order Date_month', 'sum_Sales', 'sum_Sales_percent'])
+        self.assertEqual(evidence['labels'], {'Order Date_month': 'Order Date (month)', 'sum_Sales': 'Total Sales',
+                                              'sum_Sales_percent': 'Total Sales (% of overall)'})
+        self.assertEqual((layout['xaxis']['title'], layout['yaxis']['title']), ('Order Date (month)', 'Total Sales'))
+        session.run('query_data', json.dumps({'metrics': [{'function': 'count'}, {'function': 'distinct_count', 'column': 'Sales'}]}))
+        self.assertEqual(session.evidence[1]['labels'], {'count': 'Number of rows', 'distinct_count_Sales': 'Number of different values in Sales'})
+
     def test_two_metrics_become_two_traces(self):
         self.query(('min', 'max'), group_by=[{'column': 'shop'}], chart={'type': 'bar', 'title': '<b>T</b>'})
-        self.assertEqual([t['name'] for t in self.session.charts[0]['data']], ['min_v', 'max_v'])
+        self.assertEqual([t['name'] for t in self.session.charts[0]['data']], ['Lowest v', 'Highest v'])
         self.assertNotIn('<', self.session.charts[0]['layout']['title'])
 
     def test_unsuitable_charts_are_refused_but_the_data_is_returned(self):

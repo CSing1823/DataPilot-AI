@@ -22,6 +22,7 @@ OPERATORS = ('eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'in', 'contains', 'is_missing
 MAX_METRICS, MAX_GROUPS, MAX_FILTERS, MAX_LIMIT = 5, 2, 10, 100
 DEFAULT_LIMIT, DEFAULT_DATE_PART_LIMIT = 20, 100
 MAX_HINTS, MAX_HINT_CANDIDATES = 5, 5000
+MAX_TIES = 5
 MISSING_LABEL = '(missing)'
 
 _SHORT_DATE = r'^\s*(\d{1,2})[/.\-](\d{1,2})[/.\-](?:\d{4}|\d{2})(?!\d)'
@@ -391,6 +392,48 @@ def _metric(item, columns, warnings):
     return column, function
 
 
+def _date_summary(table, group_names, group_specs, grouped, metric_names, outputs):
+    """Find the first, last, highest and lowest group of each metric over all groups.
+
+    Rows without a date are not a period, so they are left out and counted. With
+    two group columns, many groups share the first date, so only the highest and
+    lowest are given.
+    """
+    dated = np.ones(len(table), dtype=bool)
+    for name, (_, part), (_, labels, has_missing) in zip(group_names, group_specs, grouped):
+        if part and has_missing:
+            dated &= (table[name] != len(labels) - 1).to_numpy()
+    periods = table[dated]  # Already in natural, and so chronological, order.
+    if periods.empty:
+        return None
+
+    def label(position):
+        found = [labels[periods[name].iloc[position]] for name, (_, labels, _) in zip(group_names, grouped)]
+        return found[0] if len(found) == 1 else found
+
+    summary = {'groups_covered': len(periods)}
+    if len(periods) < len(table):
+        summary['groups_without_date'] = len(table) - len(periods)
+    summary['metrics'] = {}
+    for name in metric_names:
+        values, item = periods[name], {}
+        present = values.dropna()
+        if len(group_names) == 1:
+            for key, position in (('first', 0), ('last', -1)):
+                item[key] = {'group': label(position), 'value': outputs[name](values.iloc[position])}
+        for key, function in (('highest', 'max'), ('lowest', 'min')):
+            item[key] = None
+            if len(present):
+                target = getattr(present, function)()
+                positions = np.flatnonzero((values == target).to_numpy())
+                item[key] = {'value': outputs[name](target), 'groups': [label(p) for p in positions[:MAX_TIES]],
+                             'group_count': len(positions)}
+        if len(present) < len(values):
+            item['empty_groups'] = len(values) - len(present)
+        summary['metrics'][name] = item
+    return summary
+
+
 def aggregate(df, metrics, group_by=None, filters=None, sort=None, limit=None, cache=None):
     """Filter, group and aggregate every matching row, then sort and limit.
 
@@ -400,6 +443,8 @@ def aggregate(df, metrics, group_by=None, filters=None, sort=None, limit=None, c
     ColumnCache belonging to df to avoid re-parsing dates on repeated queries.
     Output columns are named "<function>_<column>" ("count" for a row count),
     "<metric>_percent", and "<column>" or "<column>_<date_part>" for groups.
+    Grouping by a date_part adds "date_summary": the first, last, highest and
+    lowest group of each metric over all matched groups, even when truncated.
     Invalid requests raise ValueError with a message that is safe to display.
     """
     metrics = _items(metrics, 'metrics', 1, MAX_METRICS)
@@ -517,6 +562,9 @@ def aggregate(df, metrics, group_by=None, filters=None, sort=None, limit=None, c
     else:
         order = table[metric_names[0]].reset_index(drop=True).sort_values(ascending=False, kind='stable').index
 
+    summary = None
+    if any(part for _, part in group_specs):
+        summary = _date_summary(table, group_names, group_specs, grouped, metric_names, outputs)
     total_groups = len(table)
     shown = table.iloc[order[:limit]]
     if total_groups > limit:
@@ -531,4 +579,5 @@ def aggregate(df, metrics, group_by=None, filters=None, sort=None, limit=None, c
         'total_groups': total_groups, 'returned_groups': len(shown),
         'truncated': total_groups > limit,
         'overall': overall, 'warnings': warnings,
+        **({'date_summary': summary} if summary else {}),
     }
